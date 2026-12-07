@@ -78,7 +78,7 @@ Tagline: A 30-second, zero-install reaction game for a physical Cloud9 booth —
 
 Tags: javascript html5 canvas web-audio-api game mini-game booth cloud9
 
-GitHub / demo link: add the repo or hosted URL before submitting.
+GitHub / demo link: https://github.com/qkrwlstjd1418-dotcom/reflex-arena · https://reflex-arena.pages.dev/ · video https://youtu.be/NUanXB1EnO0
 
 Video demo script (30–45s):
 1. Show the start screen. Say: "One file, no install. Tap to start."

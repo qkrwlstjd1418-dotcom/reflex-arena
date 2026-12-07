@@ -89,9 +89,8 @@ docs/mobile*.png              portrait phone screenshots
 verify_play.py                headless play test + screenshot capture
 verify_play_result.json       last verification output
 capture_gif.py                regenerates docs/hero.gif
-BLOG_SUBMISSION.md            bonus-track blog post ($1,000 bonus)
+record_demo.py                records the demo video from the live build
 DEVPOST_SUBMISSION.md         Devpost submission copy (title, tags, built-with)
-pitch_and_readme_layout.md    45-second booth pitch script (Korean)
 ```
 
 ## License
