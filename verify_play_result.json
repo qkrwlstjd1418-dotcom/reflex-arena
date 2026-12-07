@@ -1,0 +1,42 @@
+{
+  "desktop": {
+    "label": "desktop",
+    "hits": {
+      "cyan": 55,
+      "gold": 11,
+      "trap": 0
+    },
+    "traps_skipped": 53,
+    "state": {
+      "cssW": 876,
+      "cssH": 584,
+      "left": 42,
+      "top": 28,
+      "winW": 960,
+      "winH": 640,
+      "best": "23300"
+    },
+    "errors": [],
+    "failed": []
+  },
+  "mobile": {
+    "label": "mobile",
+    "hits": {
+      "cyan": 45,
+      "gold": 2,
+      "trap": 0
+    },
+    "traps_skipped": 49,
+    "state": {
+      "cssW": 375,
+      "cssH": 812,
+      "left": 0,
+      "top": 0,
+      "winW": 375,
+      "winH": 812,
+      "best": "6700"
+    },
+    "errors": [],
+    "failed": []
+  }
+}

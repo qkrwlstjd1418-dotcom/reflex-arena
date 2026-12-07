@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Cloud9 Reflex Arena — 30s Booth Mini-Game</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #05070d; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent;
+  }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas {
+    display: block; touch-action: none; border-radius: 14px;
+    box-shadow: 0 0 60px rgba(46,230,255,.15), 0 0 140px rgba(120,80,255,.12);
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="640"></canvas></div>
+<script>
+(function () {
+  "use strict";
+
+  var canvas = document.getElementById("game");
+  var ctx = canvas.getContext("2d");
+  var W = 960, H = 640;
+
+  /* ------------------------------------------------------------------ *
+   *  AUDIO — everything is synthesised at runtime, no asset downloads.
+   * ------------------------------------------------------------------ */
+  var actx = null;
+
+  function initAudio() {
+    if (!actx) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) { try { actx = new AC(); } catch (e) { actx = null; } }
+    }
+    if (actx && actx.state === "suspended") actx.resume();
+  }
+
+  function tone(freq, dur, type, vol, sweep) {
+    if (!actx) return;
+    var t = actx.currentTime;
+    var o = actx.createOscillator();
+    var g = actx.createGain();
+    o.type = type || "sine";
+    o.frequency.setValueAtTime(freq, t);
+    if (sweep) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq * sweep), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(vol, t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(actx.destination);
+    o.start(t); o.stop(t + dur + 0.03);
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  GEOMETRY
+   * ------------------------------------------------------------------ */
+  var COLS = 3, ROWS = 3;
+  var CELL = 150, GAP = 18;
+  var gridW = 0, gridH = 0, gridX = 0, gridY = 0;
+  var PORTRAIT = false;
+
+  // The arena adapts to the viewport: a phone held upright gets a full-screen
+  // grid instead of a letterboxed strip.
+  function layout() {
+    var vw = Math.max(1, window.innerWidth);
+    var vh = Math.max(1, window.innerHeight);
+    var ar = vw / vh;
+    PORTRAIT = ar < 1.0;
+    if (PORTRAIT) {
+      W = 430;
+      H = Math.round(Math.min(940, Math.max(700, W / ar)));
+      GAP = 14;
+    } else {
+      H = 640;
+      W = Math.round(Math.min(1440, Math.max(820, H * ar)));
+      GAP = 18;
+    }
+    var side = Math.min(W - 36, H * (PORTRAIT ? 0.60 : 0.74));
+    CELL = Math.round((side - GAP * 2) / 3);
+    gridW = COLS * CELL + (COLS - 1) * GAP;
+    gridH = ROWS * CELL + (ROWS - 1) * GAP;
+    gridX = Math.round((W - gridW) / 2);
+    gridY = Math.round(PORTRAIT ? (H - gridH) / 2 + H * 0.055 : (H - gridH) / 2 + 30);
+    canvas.width = W;
+    canvas.height = H;
+  }
+
+  // One scale factor for every font, so type keeps its weight against the grid.
+  function fs(px) { return Math.round(px * Math.min(1.6, CELL / 150)); }
+
+  function cellRect(i) {
+    var c = i % COLS, r = (i / COLS) | 0;
+    return {
+      x: gridX + c * (CELL + GAP),
+      y: gridY + r * (CELL + GAP),
+      w: CELL, h: CELL
+    };
+  }
+
+  function cellAtPoint(px, py) {
+    for (var i = 0; i < 9; i++) {
+      var r = cellRect(i);
+      if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) return i;
+    }
+    return -1;
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  STATE
+   * ------------------------------------------------------------------ */
+  var ROUND_TIME = 30;
+
+  var G = {
+    state: "menu",          // menu | playing | over
+    score: 0,
+    combo: 0,
+    bestCombo: 0,
+    best: 0,
+    timeLeft: ROUND_TIME,
+    elapsed: 0,
+    spawnTimer: 0,
+    cells: new Array(9),
+    particles: [],
+    popups: [],
+    shake: 0,
+    flash: 0,
+    flashColor: "255,255,255",
+    hits: 0,
+    misses: 0
+  };
+
+  try {
+    var saved = localStorage.getItem("c9reflex_best");
+    if (saved) G.best = parseInt(saved, 10) || 0;
+  } catch (e) { /* storage blocked — best score just won't persist */ }
+
+  function resetCells() {
+    for (var i = 0; i < 9; i++) G.cells[i] = null;
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  DIFFICULTY CURVE
+   * ------------------------------------------------------------------ */
+  function t01() { return Math.min(1, G.elapsed / ROUND_TIME); }
+  function spawnInterval() { return 0.62 - 0.38 * t01(); }   // 620ms -> 240ms
+  function targetLife() { return 1.25 - 0.60 * t01(); }      // 1250ms -> 650ms
+
+  /* ------------------------------------------------------------------ *
+   *  SPAWNING
+   * ------------------------------------------------------------------ */
+  function spawn(now) {
+    var empty = [];
+    for (var i = 0; i < 9; i++) if (!G.cells[i]) empty.push(i);
+    if (!empty.length) return;
+
+    var idx = empty[(Math.random() * empty.length) | 0];
+    var roll = Math.random();
+    var type = "normal";
+    if (G.elapsed > 4 && roll < 0.13) type = "trap";
+    else if (roll < 0.25) type = "gold";
+
+    G.cells[idx] = { type: type, born: now, life: targetLife() };
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  FEEDBACK
+   * ------------------------------------------------------------------ */
+  function burst(x, y, color, count) {
+    for (var i = 0; i < count; i++) {
+      var a = Math.random() * Math.PI * 2;
+      var sp = 120 + Math.random() * 380;
+      G.particles.push({
+        x: x, y: y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp,
+        life: 0.45 + Math.random() * 0.45,
+        max: 0.9,
+        size: 2 + Math.random() * 4,
+        color: color
+      });
+    }
+  }
+
+  function popup(x, y, text, color) {
+    G.popups.push({ x: x, y: y, text: text, color: color, life: 0.85, max: 0.85 });
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  INPUT
+   * ------------------------------------------------------------------ */
+  function hitCell(i, now) {
+    if (G.state !== "playing") return;
+    var t = G.cells[i];
+
+    if (!t) {
+      G.shake = Math.max(G.shake, 2);
+      tone(170, 0.05, "square", 0.035);
+      return;
+    }
+
+    var r = cellRect(i);
+    var cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+
+    if (t.type === "trap") {
+      G.combo = 0;
+      G.score = Math.max(0, G.score - 50);
+      G.shake = 16;
+      G.flash = 0.55;
+      G.flashColor = "255,77,109";
+      G.misses++;
+      burst(cx, cy, "#ff4d6d", 26);
+      popup(cx, cy, "-50", "#ff4d6d");
+      tone(95, 0.24, "sawtooth", 0.18, 0.45);
+      G.cells[i] = null;
+      return;
+    }
+
+    G.combo++;
+    G.hits++;
+    if (G.combo > G.bestCombo) G.bestCombo = G.combo;
+    var mult = Math.min(5, 1 + Math.floor(G.combo / 5));
+    var base = t.type === "gold" ? 300 : 100;
+    var gain = base * mult;
+    G.score += gain;
+
+    var col = t.type === "gold" ? "#ffd54a" : "#2ee6ff";
+    G.shake = Math.max(G.shake, t.type === "gold" ? 11 : 7);
+    burst(cx, cy, col, t.type === "gold" ? 30 : 18);
+    popup(cx, cy, "+" + gain, col);
+    tone(500 + Math.min(700, G.combo * 24), 0.09, "triangle", 0.13, 1.5);
+    if (t.type === "gold") tone(1040, 0.14, "sine", 0.09, 1.2);
+
+    G.cells[i] = null;
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  ROUND FLOW
+   * ------------------------------------------------------------------ */
+  function startRound() {
+    initAudio();
+    G.state = "playing";
+    G.score = 0;
+    G.combo = 0;
+    G.bestCombo = 0;
+    G.timeLeft = ROUND_TIME;
+    G.elapsed = 0;
+    G.spawnTimer = 0.25;
+    G.particles.length = 0;
+    G.popups.length = 0;
+    G.shake = 0;
+    G.flash = 0;
+    G.hits = 0;
+    G.misses = 0;
+    resetCells();
+    tone(660, 0.10, "triangle", 0.12, 1.6);
+  }
+
+  function endRound() {
+    G.state = "over";
+    G.timeLeft = 0;
+    resetCells();
+    if (G.score > G.best) {
+      G.best = G.score;
+      try { localStorage.setItem("c9reflex_best", String(G.best)); } catch (e) {}
+    }
+    tone(520, 0.18, "sine", 0.12, 0.7);
+    setTimeout(function () { tone(390, 0.30, "sine", 0.10, 0.6); }, 130);
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  UPDATE
+   * ------------------------------------------------------------------ */
+  function update(dt, now) {
+    // particles always animate
+    var i, p;
+    for (i = G.particles.length - 1; i >= 0; i--) {
+      p = G.particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { G.particles.splice(i, 1); continue; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 620 * dt;
+      p.vx *= 0.985;
+    }
+    for (i = G.popups.length - 1; i >= 0; i--) {
+      p = G.popups[i];
+      p.life -= dt;
+      p.y -= 46 * dt;
+      if (p.life <= 0) G.popups.splice(i, 1);
+    }
+    G.shake *= Math.pow(0.0025, dt);
+    G.flash *= Math.pow(0.004, dt);
+
+    if (G.state !== "playing") return;
+
+    G.elapsed += dt;
+    G.timeLeft -= dt;
+
+    if (G.timeLeft <= 0) { endRound(); return; }
+
+    G.spawnTimer -= dt;
+    if (G.spawnTimer <= 0) {
+      spawn(now);
+      G.spawnTimer = spawnInterval();
+    }
+
+    for (i = 0; i < 9; i++) {
+      var t = G.cells[i];
+      if (!t) continue;
+      if (now - t.born > t.life * 1000) {
+        G.cells[i] = null;
+        if (t.type !== "trap") {
+          G.combo = 0;
+          G.misses++;
+          G.shake = Math.max(G.shake, 5);
+          var r = cellRect(i);
+          popup(r.x + r.w / 2, r.y + r.h / 2, "MISS", "rgba(255,255,255,0.55)");
+        }
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  DRAW HELPERS
+   * ------------------------------------------------------------------ */
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function hexPath(cx, cy, r) {
+    ctx.beginPath();
+    for (var i = 0; i < 6; i++) {
+      var a = Math.PI / 180 * (60 * i - 90);
+      var x = cx + r * Math.cos(a);
+      var y = cy + r * Math.sin(a);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  }
+
+  function drawBackground(now) {
+    var g = ctx.createRadialGradient(W / 2, H * 0.42, 40, W / 2, H * 0.5, 720);
+    g.addColorStop(0, "#0d1730");
+    g.addColorStop(0.55, "#080d1a");
+    g.addColorStop(1, "#04060c");
+    ctx.fillStyle = g;
+    ctx.fillRect(-40, -40, W + 80, H + 80);
+
+    // slow drifting scan lines
+    ctx.save();
+    ctx.globalAlpha = 0.055;
+    ctx.strokeStyle = "#2ee6ff";
+    ctx.lineWidth = 1;
+    var off = (now * 0.02) % 42;
+    for (var y = -42 + off; y < H + 42; y += 42) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(W, y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawCells() {
+    for (var i = 0; i < 9; i++) {
+      var r = cellRect(i);
+      roundRect(r.x, r.y, r.w, r.h, 18);
+      ctx.fillStyle = "rgba(18,28,48,0.55)";
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "rgba(90,140,220,0.20)";
+      ctx.stroke();
+
+      // key hint
+      ctx.save();
+      ctx.globalAlpha = 0.28;
+      ctx.fillStyle = "#7fb4ff";
+      ctx.font = "600 " + fs(15) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText(String(i + 1), r.x + 12, r.y + 10);
+      ctx.restore();
+    }
+  }
+
+  function drawTargets(now) {
+    for (var i = 0; i < 9; i++) {
+      var t = G.cells[i];
+      if (!t) continue;
+
+      var r = cellRect(i);
+      var cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+      var age = (now - t.born) / (t.life * 1000);
+      var remain = Math.max(0, Math.min(1, 1 - age));
+
+      var color = "#2ee6ff";
+      if (t.type === "gold") color = "#ffd54a";
+      if (t.type === "trap") color = "#ff4d6d";
+
+      // pop-in scale
+      var pop = Math.min(1, age * 7);
+      var radius = (CELL * 0.30) * (0.72 + 0.28 * pop);
+
+      ctx.save();
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 26;
+
+      var rg = ctx.createRadialGradient(cx, cy, 4, cx, cy, radius);
+      rg.addColorStop(0, "rgba(255,255,255,0.95)");
+      rg.addColorStop(0.35, color);
+      rg.addColorStop(1, "rgba(0,0,0,0)");
+      hexPath(cx, cy, radius);
+      ctx.fillStyle = rg;
+      ctx.globalAlpha = 0.30 + 0.70 * pop;
+      ctx.fill();
+      ctx.restore();
+
+      // hex outline
+      ctx.save();
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 18;
+      hexPath(cx, cy, radius);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = 0.55 + 0.45 * pop;
+      ctx.stroke();
+      ctx.restore();
+
+      // remaining-life ring
+      ctx.save();
+      ctx.globalAlpha = 0.85;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 4;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius + 15, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * remain);
+      ctx.stroke();
+      ctx.restore();
+
+      // trap marker
+      if (t.type === "trap") {
+        ctx.save();
+        ctx.fillStyle = "#ff4d6d";
+        ctx.font = "700 " + fs(26) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("✕", cx, cy + 1);
+        ctx.restore();
+      }
+    }
+  }
+
+  function drawParticles() {
+    ctx.save();
+    for (var i = 0; i < G.particles.length; i++) {
+      var p = G.particles[i];
+      var a = Math.max(0, p.life / p.max);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size * a, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawPopups() {
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (var i = 0; i < G.popups.length; i++) {
+      var p = G.popups[i];
+      var a = Math.max(0, p.life / p.max);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = p.color;
+      ctx.font = "700 " + fs(26) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+      ctx.fillText(p.text, p.x, p.y);
+    }
+    ctx.restore();
+  }
+
+  function drawHUD() {
+    var S = Math.min(1.6, CELL / 150);
+    var m = Math.round(44 * S);
+    var top = Math.round(34 * S);
+    ctx.save();
+    ctx.textBaseline = "top";
+
+    // score
+    ctx.textAlign = "left";
+    ctx.fillStyle = "rgba(160,200,255,0.65)";
+    ctx.font = "600 " + Math.round(13 * S) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.fillText("SCORE", m, top);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "800 " + Math.round(44 * S) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.fillText(String(G.score), m, Math.round(52 * S));
+
+    // combo
+    if (G.combo > 1) {
+      ctx.textAlign = "center";
+      var mult = Math.min(5, 1 + Math.floor(G.combo / 5));
+      ctx.fillStyle = "#2ee6ff";
+      ctx.font = "800 " + Math.round(34 * S) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+      ctx.fillText(G.combo + "x", W / 2, Math.round(46 * S));
+      ctx.fillStyle = "rgba(160,200,255,0.6)";
+      ctx.font = "600 " + Math.round(13 * S) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+      ctx.fillText("MULTIPLIER " + mult + "×", W / 2, Math.round(86 * S));
+    }
+
+    // timer
+    ctx.textAlign = "right";
+    ctx.fillStyle = "rgba(160,200,255,0.65)";
+    ctx.font = "600 " + Math.round(13 * S) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.fillText("TIME", W - m, top);
+    ctx.fillStyle = G.timeLeft <= 5 ? "#ff4d6d" : "#ffffff";
+    ctx.font = "800 " + Math.round(44 * S) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.fillText(G.timeLeft.toFixed(1), W - m, Math.round(52 * S));
+
+    // timer bar
+    var bw = W - m * 2;
+    var by = Math.round(112 * S);
+    ctx.fillStyle = "rgba(255,255,255,0.08)";
+    roundRect(m, by, bw, 6, 3);
+    ctx.fill();
+    ctx.fillStyle = G.timeLeft <= 5 ? "#ff4d6d" : "#2ee6ff";
+    roundRect(m, by, Math.max(0, bw * (G.timeLeft / ROUND_TIME)), 6, 3);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawMenu(now) {
+    var S = Math.min(1.6, CELL / 150);
+    var pulse = 0.5 + 0.5 * Math.sin(now * 0.004);
+
+    // title block sits above the empty arena
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.shadowColor = "rgba(46,230,255,0.55)";
+    ctx.shadowBlur = 26 + pulse * 18;
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "800 " + fs(62) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.fillText("REFLEX ARENA", W / 2, gridY - Math.round(64 * S));
+    ctx.restore();
+
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#2ee6ff";
+    ctx.font = "700 " + fs(19) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.fillText("CLOUD9 BOOTH CHALLENGE · 30 SECONDS", W / 2, gridY - Math.round(24 * S));
+
+    // start prompt lives inside the empty arena, where the eye already is
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "700 " + fs(26) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.globalAlpha = 0.55 + 0.45 * pulse;
+    ctx.fillText(
+      PORTRAIT ? "TAP TO START" : "PRESS SPACE / TAP TO START",
+      W / 2, gridY + gridH / 2 + Math.round(10 * S)
+    );
+    ctx.restore();
+
+    // rules under the grid
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(200,220,255,0.72)";
+    ctx.font = "500 " + fs(18) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    var lines = PORTRAIT
+      ? ["Blue 100 · Gold 300 · Red ✕ −50", "Red ✕ breaks your combo", "Tap a tile, or press 1–9"]
+      : ["Blue 100 · Gold 300 · Red ✕ −50 and a combo break · Tap a tile or press keys 1–9"];
+    var base = gridY + gridH + Math.round(40 * S);
+    var step = Math.round(30 * S);
+    for (var li = 0; li < lines.length; li++) {
+      ctx.fillText(lines[li], W / 2, base + li * step);
+    }
+    ctx.restore();
+  }
+
+  function drawOver() {
+    ctx.save();
+    ctx.fillStyle = "rgba(4,7,14,0.82)";
+    ctx.fillRect(0, 0, W, H);
+
+    var S = Math.min(1.6, CELL / 150);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(160,200,255,0.7)";
+    ctx.font = "700 " + fs(18) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.fillText("ROUND OVER", W / 2, H / 2 - Math.round(200 * S));
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "800 " + fs(96) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.fillText(String(G.score), W / 2, H / 2 - Math.round(80 * S));
+
+    ctx.fillStyle = "rgba(200,220,255,0.85)";
+    ctx.font = "600 " + fs(22) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.fillText("Best combo " + G.bestCombo + "   ·   Hits " + G.hits + "   ·   Misses " + G.misses, W / 2, H / 2 + Math.round(30 * S));
+
+    ctx.fillStyle = G.score >= G.best && G.score > 0 ? "#ffd54a" : "rgba(160,200,255,0.75)";
+    ctx.font = "700 " + fs(24) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.fillText(
+      G.score >= G.best && G.score > 0 ? "★ NEW PERSONAL BEST ★" : "Personal best " + G.best,
+      W / 2, H / 2 + Math.round(82 * S)
+    );
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "700 " + fs(22) + "px -apple-system, Segoe UI, Roboto, sans-serif";
+    ctx.globalAlpha = 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(performance.now() * 0.005));
+    ctx.fillText("PRESS SPACE / TAP TO PLAY AGAIN", W / 2, H / 2 + Math.round(180 * S));
+    ctx.restore();
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  MAIN LOOP
+   * ------------------------------------------------------------------ */
+  var last = 0;
+
+  function frame(now) {
+    var dt = last ? Math.min(0.05, (now - last) / 1000) : 0.016;
+    last = now;
+
+    update(dt, now);
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    var sx = 0, sy = 0;
+    if (G.shake > 0.2) {
+      sx = (Math.random() - 0.5) * G.shake;
+      sy = (Math.random() - 0.5) * G.shake;
+    }
+
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    drawBackground(now);
+    drawCells();
+    drawTargets(now);
+    drawParticles();
+    drawPopups();
+
+    if (G.state === "playing") drawHUD();
+    if (G.state === "menu") drawMenu(now);
+    if (G.state === "over") drawOver();
+
+    ctx.restore();
+
+    if (G.flash > 0.01) {
+      ctx.fillStyle = "rgba(" + G.flashColor + "," + G.flash.toFixed(3) + ")";
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  EVENTS
+   * ------------------------------------------------------------------ */
+  function toCanvas(e) {
+    var rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) / rect.width * W,
+      y: (e.clientY - rect.top) / rect.height * H
+    };
+  }
+
+  canvas.addEventListener("pointerdown", function (e) {
+    e.preventDefault();
+    initAudio();
+    if (G.state !== "playing") { startRound(); return; }
+    var p = toCanvas(e);
+    var i = cellAtPoint(p.x, p.y);
+    if (i >= 0) hitCell(i, performance.now());
+  }, { passive: false });
+
+  window.addEventListener("keydown", function (e) {
+    if (e.repeat) return;
+
+    if (e.code === "Space" || e.code === "Enter") {
+      e.preventDefault();
+      if (G.state !== "playing") startRound();
+      return;
+    }
+var n = -1;
+    if (e.key >= "1" && e.key <= "9") n = parseInt(e.key, 10) - 1;
+    else if (e.code && e.code.indexOf("Numpad") === 0) {
+      var d = parseInt(e.code.slice(6), 10);
+      if (d >= 1 && d <= 9) n = d - 1;
+    }
+    if (n >= 0) {
+      e.preventDefault();
+      initAudio();
+      if (G.state === "playing") hitCell(n, performance.now());
+    }
+  });
+
+  window.addEventListener("blur", function () {
+    if (G.state === "playing") endRound();
+  });
+
+  function resize() {
+    layout();
+    var pad = PORTRAIT ? 0 : 28;
+    var vw = window.innerWidth - pad * 2;
+    var vh = window.innerHeight - pad * 2;
+    var s = Math.min(vw / W, vh / H);
+    if (s <= 0) s = 1;
+    canvas.style.width = Math.round(W * s) + "px";
+    canvas.style.height = Math.round(H * s) + "px";
+  }
+
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", resize);
+  resize();
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
